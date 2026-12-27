@@ -1,0 +1,337 @@
+# Controls Yoolax blinds using 868 MHz RF Novo protocol
+# Reverse-engineered by Jeff Brown
+#
+# Board: Sub‑GHz 855–925 MHz Bridge – ESP32‑C6 WiFi/Zigbee
+#   - https://www.tindie.com/products/elecram/subghz-855925-mhz-bridge-esp32c6-wifizigbee/
+#   - https://elecram.com/products/esp32-c6-wifi-zigbee-to-855-925mhz-wireless?variant=52605637099853
+#
+# On-board devices:
+#   - "EN" button: resets the MCU
+#   - "IO9" button: GPIO9, bootloader entry strapping pin, active low
+#   - Status LED: GPIO15, active high
+#   - CC1101 transceiver module:
+#     - SCK: GPIO6
+#     - MOSI/SDI: GPIO7
+#     - MISO/SDO/GDO1: GPIO2
+#     - CSN: GPIO18
+#     - GDO0: GPIO15
+#     - GDO2: GPIO14
+#
+# CC1101 references:
+#   - Datasheet: https://www.ti.com/lit/ds/symlink/cc110l.pdf
+#   - Whitening: https://www.ti.com/lit/an/swra322/swra322.pdf
+#
+# Format:
+#   - Preamble: 5 bytes of 0xAA
+#   - Sync word: 0x4B, 0xD4
+#   - Length: 0x0A (always 10)
+#   - Main payload: 8 bytes, XOR each byte with the sequence number embedded within the payload
+#     - Remote control unique ID: 3 bytes, constant for a given remote control
+#     - Sequence number: 1 byte, raw value increments from 1 to 248 with each packet (including within a frame)
+#     - Channel: 1 byte
+#         - 0: Channel 1
+#         - 1: Channel 2
+#         - 2: Channel 3
+#         - 3: Channel 4
+#         - 4: Channel 5
+#         - 5: All channels
+#         - 7: Channel 6
+#     - Key: 2 bytes, exactly 1 bit is set in first byte (keys cannot be chorded)
+#        - 0x01 0xEB: Pause (both pause buttons emit the same code)
+#        - 0x02 0xAF: Close
+#        - 0x04 0xFA: Open
+#        - 0x08 0xAD: P1 (in battery compartment)
+#        - 0x10 0xDB: Turn clockwise
+#        - 0x20 0xBD: Turn counter-clockwise
+#        - 0x80 0xDC: P2 (in battery compartment, only begins reporting after being held for 5 seconds)
+#     - Repeat number: 1 byte, starts at 0 on key press, increments for each repeated frame while the key is held
+#   - Sequence number plus 7: 1 byte (ranges from 8 to 255)
+#   - Checksum: arithmetic sum of previous 9 bytes truncated to 8 bits
+#
+# Protocol:
+#   - The minimum transfer unit is a frame containing 3 packets, the contents of each of those packets will be
+#     the same except for the sequence number which increments for every packet sent by a remote.  The transmitter
+#     remains on and sends a low tone (zero) for ~9.5 ms between each packet within the frame and for ~20 ms after
+#     the last packet of the frame (although these delays keep the radio channel busy they do not seem significant
+#     for signaling).
+#   - When the user presses a key, the remote sends one or two frames with repeat number = 0.
+#   - While the user continues to hold the key, the remote sends more frames with incrementing repeat numbers.
+#   - When the user releases a key, no more frames are sent.
+#   - Timing:
+#     - Packet duration: ~15 ms (including preamble and data)
+#     - Inter-packet padding: ~9.5 ms (transmitter remains on and sends low tone)
+#     - Last packet padding: ~20 ms (trasmitter remains on and sends low tone)
+#     - Frame duration: ~84 ms (including 3 packets, 2 inter-packet paddings, and last packet padding)
+#     - Frame repetition rate: ~121 ms (from start of one frame to start of next frame)
+
+esphome:
+  name: blind-date
+  friendly_name: Blind Date
+
+esp32:
+  variant: esp32c6
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+    advanced:
+      assertion_level: silent
+      flash_chip: generic
+
+logger:
+  baud_rate: 921600
+  level: DEBUG
+
+api:
+  encryption:
+    key: !secret api_key
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    encryption:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+
+status_led:
+  pin: 19
+
+# binary_sensor:
+#   - platform: gpio
+#     name: Mode
+#     id: mode
+#     pin:
+#       number: 9
+#       inverted: true
+#       mode:
+#         input: true
+#         pullup: true
+#       ignore_strapping_warning: true
+
+spi:
+  clk_pin: 6
+  mosi_pin: 7
+  miso_pin: 2
+
+packages:
+  # Provides a cover entity to remotely control the blinds.
+  blind_controller:
+    substitutions:
+      CONTROLLER_REMOTE_ID: 0x0f869f
+      CONTROLLER_CHANNEL: 1
+      TILT_DURATION_MS: 3000  # how long does it actually take?
+
+    cover:
+      - id: blind_cover
+        name: "Blind"
+        platform: template
+        optimistic: true
+        assumed_state: true
+        open_action:
+          then:
+            - lambda: |-
+                id(blind_press_key).execute(${BLIND_KEY_OPEN});
+        close_action:
+          then:
+            - lambda: |-
+                id(blind_press_key).execute(${BLIND_KEY_CLOSE});
+        stop_action:
+          then:
+            - lambda: |-
+                id(blind_press_key).execute(${BLIND_KEY_PAUSE});
+        tilt_action:
+          then:
+            # Tilt all the way towards the target
+            - lambda: |-
+                id(blind_press_key).execute(tilt < 0.5f ? ${BLIND_KEY_CCW} : ${BLIND_KEY_CW});
+            - delay: ${TILT_DURATION_MS}ms
+            - if:
+                lambda: 'return tilt > 0.0f && tilt < 1.0f;'
+                then:
+                  # Tilt back towards the setpoint based on a proportional time delay
+                  - lambda: |-
+                      id(blind_press_key).execute(tilt < 0.5f ? ${BLIND_KEY_CW} : ${BLIND_KEY_CCW});
+                  - delay: !lambda 'return (${TILT_DURATION_MS}) * (tilt < 0.5f ? tilt : 1.0f - tilt);'
+                  - lambda: |-
+                      id(blind_press_key).execute(${BLIND_KEY_PAUSE});
+
+    script:
+      - id: blind_press_key
+        parameters:
+          key: uint8_t
+        then:
+          lambda: |-
+            id(blind_send_frame_with_auto_seq).execute(${CONTROLLER_REMOTE_ID}, ${CONTROLLER_CHANNEL}, key, 0);
+
+  # Sends and receives packets for the blinds.
+  blind_protocol:
+    substitutions:
+      BLIND_KEY_PAUSE: 0
+      BLIND_KEY_CLOSE: 1
+      BLIND_KEY_OPEN: 2
+      BLIND_KEY_P1: 3
+      BLIND_KEY_CW: 4
+      BLIND_KEY_CCW: 5
+      BLIND_KEY_P2: 6
+      BLIND_CONSTANTS: |-
+        // Declare constants used for decoding and encoding packets.
+        // They could be moved to a header file but it's more convenient to keep them in YAML for ease of distribution.
+        constexpr const char* TAG = "blind";
+        constexpr const char* CHANNEL_NAMES[] = {"ALL", "1", "2", "3", "4", "5", "6"};       
+        constexpr const uint16_t KEY_CODES[] = {0x01eb, 0x02af, 0x04fa, 0x08ad, 0x10db, 0x20bd, 0x80dc};
+        constexpr const char* KEY_NAMES[] = {"PAUSE", "CLOSE", "OPEN", "P1", "CW", "CCW", "P2"};
+
+    cc1101:
+      - id: blind_radio
+        cs_pin: 18
+        gdo0_pin:
+          number: 15
+          ignore_strapping_warning: true
+        frequency: 868.0MHz
+        symbol_rate: 9600
+        modulation_type: 2-FSK
+        fsk_deviation: 52.5kHz
+        filter_bandwidth: 203kHz  # Allow for at least 105 kHz signal +/- 30 kHz frequency offset plus 20% margin
+        dc_blocking_filter: true
+        output_power: 11
+        packet_mode: true
+        packet_length: 0
+        num_preamble: 5 
+        whitening: false
+        sync_mode: 16/16
+        sync1: 0x4b
+        sync0: 0xd4
+        crc_enable: false
+        on_packet:
+          then:
+            lambda: |-
+              ${BLIND_CONSTANTS}
+
+              if (x.size() != 10) return;    
+              char hex[21];
+              ESP_LOGD(TAG, "Packet: 0x%s, freq. offset: %.0f Hz, rssi: %.1f dBm, lqi: %u", format_hex_to(hex, x), freq_offset, rssi, lqi);
+    
+              const uint8_t seq = x[3];
+              uint8_t actual_checksum = 0;
+              for (unsigned i = 0; i < 8; i++) {
+                actual_checksum += x[i];
+                x[i] ^= seq;
+              }
+              actual_checksum += x[8];
+              const uint32_t remote_id = (x[0] << 16) | (x[1] << 8) | x[2];
+              const uint8_t raw_channel = x[4];
+              const uint16_t raw_key = (x[5] << 8) | x[6];
+              const uint8_t repeat = x[7];
+              const uint8_t seq_plus_7 = x[8];
+              const uint8_t checksum = x[9];
+              ESP_LOGD(TAG, "  data: 0x%s, seq: %d, remote id: 0x%06" PRIx32 ", raw channel: 0x%02x, raw key: 0x%04x, repeat: %d, checksum: 0x%02x",
+                  format_hex_to(hex, x), seq, remote_id, raw_channel, raw_key, repeat, checksum);
+
+              if (checksum != actual_checksum) {
+                ESP_LOGD(TAG, "  * checksum mismatch: expected 0x%02x, got 0x%02x", checksum, actual_checksum);
+                return;
+              }
+
+              if (seq_plus_7 != seq + 7) {
+                ESP_LOGD(TAG, "  * seq_plus_7 mismatch: expected %d, got %d", seq + 7, seq_plus_7);
+                return;
+              }
+
+              uint8_t channel;
+              if (raw_channel < 5) {
+                channel = raw_channel + 1;
+              } else if (raw_channel == 5) {
+                channel = 0;
+              } else if (raw_channel == 7) {
+                channel = 6;
+              } else {
+                ESP_LOGD(TAG, "  * raw channel out of range: 0x%02x", raw_channel);
+                return;
+              }
+
+              const auto key_end = KEY_CODES + sizeof(KEY_CODES) / sizeof(KEY_CODES[0]);
+              auto key_it = std::find(KEY_CODES, key_end, raw_key);
+              if (key_it == key_end) {
+                ESP_LOGD(TAG, "  * raw key not supported: 0x%04x", raw_key);
+                return;
+              }
+              const uint8_t key = key_it - KEY_CODES;
+
+              id(blind_receive_packet).execute(remote_id, seq, channel, key, repeat);
+
+    script:
+      # Called when a packet is received from a remote.
+      - id: blind_receive_packet
+        parameters:
+          remote_id: uint32_t # remote control id (24 bits)
+          seq: uint8_t        # sequence number
+          channel: uint8_t    # channel 1 to 6, or 0 for all channels
+          key: uint8_t        # key index
+          repeat: uint8_t     # repeat number
+        then:
+          lambda: |-
+            ${BLIND_CONSTANTS}
+            ESP_LOGI(TAG, "Received packet from remote id: 0x%06" PRIx32 ", seq: %d, channel: %s, key: %s, repeat: %d",
+                remote_id, seq, CHANNEL_NAMES[channel], KEY_NAMES[key], repeat);
+      # Sends a packet to a remote.
+      - id: blind_send_packet
+        parameters:
+          remote_id: uint32_t # remote control id (24 bits)
+          seq: uint8_t        # sequence number
+          channel: uint8_t    # channel 1 to 6, or 0 for all channels
+          key: uint8_t        # key index
+          repeat: uint8_t     # repeat number
+        then:
+          lambda: |-
+            ${BLIND_CONSTANTS}
+            ESP_LOGI(TAG, "Sending packet to remote id: 0x%06" PRIx32 ", seq: %d, channel: %s, key: %s, repeat: %d",
+                remote_id, seq, CHANNEL_NAMES[channel], KEY_NAMES[key], repeat);
+            uint8_t packet[10];
+            packet[0] = remote_id >> 16;
+            packet[1] = (remote_id >> 8) & 0xff;
+            packet[2] = remote_id & 0xff;
+            packet[3] = 0;
+            packet[4] = channel == 0 ? 0x05 : channel == 6 ? 0x07 : channel - 1;
+            packet[5] = KEY_CODES[key] >> 8;
+            packet[6] = KEY_CODES[key] & 0xff;
+            packet[7] = repeat;
+            packet[8] = seq + 7;
+            packet[9] = 0;
+            for (unsigned i = 0; i < 8; i++) {
+              packet[i] ^= seq;
+              packet[9] += packet[i];
+            }
+            packet[9] += packet[8];
+            id(blind_radio).transmit_packet(packet, sizeof(packet));
+            
+      # Sends a packet to a remote with an auto-incrementing sequence number.
+      - id: blind_send_packet_with_auto_seq
+        parameters:
+          remote_id: uint32_t # remote control id (24 bits)
+          channel: uint8_t    # channel 1 to 6, or 0 for all channels
+          key: uint8_t        # key index
+          repeat: uint8_t     # repeat number
+        then:
+          lambda: |-
+            static uint8_t seq = 0;
+            if (++seq == 249)
+              seq = 1;
+            id(blind_send_packet).execute(remote_id, seq, channel, key, repeat);
+      # Sends a frame of 3 packets with an auto-incrementing sequence number.
+      # Includes approximate inter-packet and inter-frame delays.
+      - id: blind_send_frame_with_auto_seq
+        parameters:
+          remote_id: uint32_t # remote control id (24 bits)
+          channel: uint8_t    # channel 1 to 6, or 0 for all channels
+          key: uint8_t        # key index
+          repeat: uint8_t     # repeat number
+        then:
+          - repeat:
+              count: 3
+              then:
+                - lambda: |-
+                    id(blind_send_packet_with_auto_seq).execute(remote_id, channel, key, repeat);
+                - delay: 9ms
+          - delay: 10ms
